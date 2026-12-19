@@ -1,4 +1,5 @@
 name: Build voice card transfer
+run-name: Kopilka iOS voice card build 5 (${{ github.event_name }})
 on:
   workflow_dispatch:
   push:
