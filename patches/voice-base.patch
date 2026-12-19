@@ -1,0 +1,528 @@
+diff --git a/Koshelek/Brain.swift b/Koshelek/Brain.swift
+index c618416..9310d18 100644
+--- a/Koshelek/Brain.swift
++++ b/Koshelek/Brain.swift
+@@ -1,5 +1,6 @@
+ import Foundation
+ import Security
++import CoreFoundation
+ import SwiftData
+ import UIKit
+ 
+@@ -119,13 +120,15 @@ enum Claude {
+     /// Умная модель (разбор месяца, советник).
+     static var smartModel: String { APIConfig.model.isEmpty ? APIConfig.defaultSmart : APIConfig.model }
+ 
+-    static func ask(_ prompt: String, images: [Data] = [], model: String? = nil, maxTokens: Int = 2048) async throws -> String {
++    static func ask(_ prompt: String, images: [Data] = [], model: String? = nil, maxTokens: Int = 2048,
++                    timeout: TimeInterval = 90, retry: Bool = true) async throws -> String {
+         var content: [[String: Any]] = images.map {
+             ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": $0.base64EncodedString()]]
+         }
+         content.append(["type": "text", "text": prompt])
+         let body: [String: Any] = ["model": model ?? fastModel, "max_tokens": maxTokens, "messages": [["role": "user", "content": content]]]
+-        return try await retrying { try await send(body, timeout: 90) }
++        if !retry { return try await send(body, timeout: timeout) }
++        return try await retrying { try await send(body, timeout: timeout) }
+     }
+ 
+     /// Один повтор при коротком сбое сети или шлюза — чтобы разбор не падал из-за секундной заминки.
+@@ -199,8 +202,8 @@ enum Claude {
+     }
+ 
+     /// Достаёт JSON из ответа (целиком, из блока ``` или от первой скобки до последней).
+-    static func json(_ prompt: String, images: [Data] = []) async throws -> Any {
+-        let text = try await ask(prompt, images: images)
++    static func json(_ prompt: String, images: [Data] = [], timeout: TimeInterval = 90, retry: Bool = true) async throws -> Any {
++        let text = try await ask(prompt, images: images, timeout: timeout, retry: retry)
+         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+         if let r = s.range(of: "```") {
+             var inner = String(s[r.upperBound...])
+@@ -279,7 +282,7 @@ enum Brain {
+         return t
+     }
+ 
+-    static func clean(_ raw: Any, ctx: ModelContext) -> [ParsedItem] {
++    static func clean(_ raw: Any, ctx: ModelContext, voice: Bool = false) -> [ParsedItem] {
+         var arr: [[String: Any]] = []
+         if let a = raw as? [[String: Any]] { arr = a }
+         else if let o = raw as? [String: Any], let a = o["items"] as? [[String: Any]] { arr = a }
+@@ -288,7 +291,8 @@ enum Brain {
+         let accs = ctx.live(Account.self)
+         let limit = Date().addingMonths(1)
+         func num(_ v: Any?) -> Double {
+-            if let d = v as? Double { return d }
++            if let n = v as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return 0 }
++            if let d = v as? Double, d.isFinite { return d }
+             if let i = v as? Int { return Double(i) }
+             if let s = v as? String { return parseAmount(s) ?? 0 }
+             return 0
+@@ -296,8 +300,11 @@ enum Brain {
+         return arr.compactMap { x -> ParsedItem? in
+             let raw = num(x["amount"])
+             let amount = (abs(raw) * 100).rounded() / 100
+-            guard amount > 0 else { return nil }
+-            var date = (x["date"] as? String).flatMap { DF.parseISO($0) } ?? Date().noon
++            guard amount.isFinite, amount > 0 else { return nil }
++            if voice && raw < 0 && (x["kind"] as? String) != "goal" { return nil }
++            let parsedDate = (x["date"] as? String).flatMap { DF.parseISO($0) }
++            if voice && (parsedDate.map { $0.day0 > Date().day0 } ?? (x["date"] != nil)) { return nil }
++            var date = parsedDate ?? Date().noon
+             if date > limit { date = Date().noon }
+             var it = ParsedItem(amount: amount, amountText: Fmt.input(amount), date: date)
+             if (x["kind"] as? String) == "debt", let s = x["debt"] as? String, let d = debts.first(where: { $0.uid.uuidString == s }), !d.isClosed {
+@@ -308,6 +315,8 @@ enum Brain {
+                 it.kind = .goal; it.goalID = g.uid; it.note = g.name; it.sign = raw < 0 ? -1 : 1
+                 return it
+             }
++            if voice && (x["kind"] as? String) != "tx" { return nil }
++            if voice && !["inc", "exp"].contains(x["type"] as? String ?? "") { return nil }
+             if let s = x["acc"] as? String, let a = accs.first(where: { $0.uid.uuidString == s }) { it.accID = a.uid }
+             if (x["kind"] as? String) == "rec" {
+                 it.kind = .rec
+@@ -333,12 +342,13 @@ enum Brain {
+         - Выдели каждую реально совершённую денежную операцию. То, что человек только планирует или хочет купить, не добавляй.
+         - Если человек поправился («ой нет, не пятьсот, а шестьсот») — бери исправленное.
+         - Числа словами и сленг: «полторы тыщи»=1500, «тыща», «штука», «косарь»=1000, «пятихатка»=500, «полтос»=50, «сотка»=100, «пятёрка» в контексте тысяч=5000, «восемь пятьсот», «восемь с половиной» (о тысячах)=8500, «к» и «тыс»=×1000. «где-то», «примерно», «около» — бери названное число.
+-        - Даты: «вчера», «позавчера», «в пятницу», «на выходных» переведи в YYYY-MM-DD, не позже сегодня. Если не сказано — сегодня.
++        - Разбирай дату для каждой операции отдельно: «вчера кофе 250; сегодня такси 400» — две разные даты. Даты в YYYY-MM-DD, не позже сегодня.
++        - Сумма 250,75 или 250.75 — это 250 рублей 75 копеек, не две операции. Время (18:30) и номера карт не являются суммой. Не придумывай сумму.
+         - Обычные операции: {"kind":"tx","type":"exp"|"inc","amount":число,"cat":"id","date":"YYYY-MM-DD","note":"коротко, с большой буквы, до 40 символов"}. Магазин или место — в note.
+         Ответь только JSON-массивом записей. Если ничего не нашлось — [].
+         """
+-        let raw = try await Claude.json(prompt)
+-        let items = clean(raw, ctx: ctx)
++        let raw = try await Claude.json(prompt, timeout: 8, retry: false)
++        let items = clean(raw, ctx: ctx, voice: true)
+         return items.isEmpty ? LocalParser.parse(text) : items
+     }
+ 
+@@ -377,7 +387,8 @@ enum Brain {
+         """
+         guard let o = try await Claude.json(prompt, images: images) as? [String: Any] else { throw ClaudeError.badReply }
+         func num(_ v: Any?) -> Double {
+-            if let d = v as? Double { return d }
++            if let n = v as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return 0 }
++            if let d = v as? Double, d.isFinite { return d }
+             if let i = v as? Int { return Double(i) }
+             if let s = v as? String { return parseAmount(s) ?? 0 }
+             return 0
+@@ -419,28 +430,105 @@ enum LocalParser {
+         ("fun", "кино|игр|steam|концерт|клуб|скин"), ("gifts", "подар"),
+     ]
+ 
++    private static let separatorRE = try! NSRegularExpression(pattern: "(?<![0-9]),|,(?![0-9])|[;\\r\\n]+")
++    private static let numberRE = try! NSRegularExpression(
++        pattern: "(?<![\\p{L}\\p{N}.,])([−–-]?[0-9]+(?:[ \\u00A0\\u202F][0-9]{3})*(?:[.,][0-9]+)?)(?![0-9.,][0-9])(?:[ \\t]*(тыс[а-яё.]*|к(?![а-яё])|k(?![a-z])))?",
++        options: [.caseInsensitive])
++    private static let timeRE = try! NSRegularExpression(pattern: "(?<![0-9])(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?![0-9])")
++    private static let uncertainRE = try! NSRegularExpression(
++        pattern: "(?:^|[^а-яё])(?:минус|планирую|хочу купить|не покупал[аи]?|ой нет|не [0-9])(?:$|[^а-яё])",
++        options: [.caseInsensitive])
++    private static let words: [String: Int] = [
++        "один":1,"одна":1,"два":2,"две":2,"три":3,"четыре":4,"пять":5,"шесть":6,"семь":7,"восемь":8,"девять":9,
++        "десять":10,"одиннадцать":11,"двенадцать":12,"тринадцать":13,"четырнадцать":14,"пятнадцать":15,
++        "шестнадцать":16,"семнадцать":17,"восемнадцать":18,"девятнадцать":19,"двадцать":20,"тридцать":30,"сорок":40,
++        "пятьдесят":50,"шестьдесят":60,"семьдесят":70,"восемьдесят":80,"девяносто":90,"сто":100,
++        "двести":200,"триста":300,"четыреста":400,"пятьсот":500,"шестьсот":600,"семьсот":700,"восемьсот":800,"девятьсот":900
++    ]
++    private static let thousands = ["тысяча", "тысячи", "тысяч", "тыщу", "тыща", "тыщи", "тыщ"]
++    private static let wordRE = try! NSRegularExpression(
++        pattern: "(?<![а-яё])(?:" + (Array(words.keys) + thousands).sorted { $0.count > $1.count }.joined(separator: "|") + ")(?![а-яё])",
++        options: [.caseInsensitive])
++    private static let removalRE = try! NSRegularExpression(pattern: "(?<![а-яё])(?:позавчера|вчера|сегодня|рублей|рубля|рубль|руб\\.?)(?![а-яё])|₽",
++                                                           options: [.caseInsensitive])
++    private static let incomeRE = try! NSRegularExpression(pattern: "получил|пришл|доход|заработал", options: [.caseInsensitive])
++    private static let categoryRE = keywords.compactMap { id, pattern in
++        (try? NSRegularExpression(pattern: pattern)).map { (id, $0) }
++    }
++
++    private static func wordAmount(_ text: String, ns: NSString, range: NSRange) -> (Double, NSRange)? {
++        let matches = wordRE.matches(in: text, range: range)
++        guard let first = matches.first, let last = matches.last else { return nil }
++        var end = first.range.location
++        var total = 0, group = 0, previous = 1000
++        for match in matches {
++            let gap = NSRange(location: end, length: match.range.location - end)
++            guard ns.substring(with: gap).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
++            let word = ns.substring(with: match.range).lowercased()
++            if thousands.contains(word) {
++                guard total == 0 else { return nil }
++                total = max(1, group) * 1000
++                group = 0
++                previous = 1000
++            } else if let value = words[word] {
++                guard value < previous, value < 100 || group == 0,
++                      !(previous < 100 && previous % 10 != 0),
++                      !(previous < 100 && value >= 10) else { return nil }
++                group += value
++                previous = value
++            }
++            end = NSMaxRange(match.range)
++        }
++        let amount = total + group
++        guard amount > 0 else { return nil }
++        return (Double(amount), NSRange(location: first.range.location, length: NSMaxRange(last.range) - first.range.location))
++    }
++
+     static func parse(_ text: String) -> [ParsedItem] {
+-        let lt = text.lowercased()
+-        var date = Date().noon
+-        if lt.contains("позавчера") { date = Date().addingDays(-2).noon } else if lt.contains("вчера") { date = Date().addingDays(-1).noon }
+-        let parts = text.components(separatedBy: CharacterSet(charactersIn: ",;\n")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+-        guard let numRe = try? NSRegularExpression(pattern: "(\\d[\\d\\s]*(?:[.,]\\d+)?)\\s*(тыс[а-яё.]*|к(?![а-яё])|k(?![a-z]))?", options: [.caseInsensitive]) else { return [] }
++        let source = text as NSString
++        let fullRange = NSRange(location: 0, length: source.length)
++        var parts: [String] = [], from = 0
++        for separator in separatorRE.matches(in: text, range: fullRange) {
++            parts.append(source.substring(with: NSRange(location: from, length: separator.range.location - from)))
++            from = NSMaxRange(separator.range)
++        }
++        parts.append(source.substring(from: from))
+         var out: [ParsedItem] = []
+-        for p in parts {
++        for raw in parts {
++            let p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++            guard !p.isEmpty else { continue }
+             let ns = p as NSString
+-            guard let m = numRe.firstMatch(in: p, range: NSRange(location: 0, length: ns.length)) else { continue }
+-            guard var amount = parseAmount(ns.substring(with: m.range(at: 1))) else { continue }
+-            if m.range(at: 2).location != NSNotFound { amount *= 1000 }
+-            guard amount > 0 else { continue }
++            let range = NSRange(location: 0, length: ns.length)
++            guard uncertainRE.firstMatch(in: p, range: range) == nil else { continue }
++            let times = timeRE.matches(in: p, range: range)
++            let nums = numberRE.matches(in: p, range: range).filter { number in
++                !times.contains { NSIntersectionRange(number.range, $0.range).length > 0 }
++            }
++            var amount: Double
++            let amountRange: NSRange
++            if nums.count == 1, let m = nums.first {
++                let digits = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "\u{202F}", with: "")
++                guard let parsed = parseAmount(digits) else { continue }
++                amount = parsed * (m.range(at: 2).location == NSNotFound ? 1 : 1000)
++                amountRange = m.range
++            } else if nums.isEmpty, let word = wordAmount(p, ns: ns, range: range) {
++                amount = word.0
++                amountRange = word.1
++            } else {
++                continue
++            }
++            guard amount.isFinite, amount > 0 else { continue }
+             let low = p.lowercased()
+-            var cat: String? = nil
+-            for (c, pat) in keywords where low.range(of: pat, options: .regularExpression) != nil { cat = c; break }
+-            let isInc = (cat.map { Catalog.cat($0).kind == .inc } ?? false) || low.range(of: "получил|пришл|доход|заработал", options: .regularExpression) != nil
++            let lowRange = NSRange(location: 0, length: (low as NSString).length)
++            let cat = categoryRE.first { $0.1.firstMatch(in: low, range: lowRange) != nil }?.0
++            let isInc = (cat.map { Catalog.cat($0).kind == .inc } ?? false) || incomeRE.firstMatch(in: low, range: lowRange) != nil
+             let type: TxKind = isInc ? .inc : .exp
+             let catID = Catalog.valid(cat ?? "", for: type)
+-            var note = ns.replacingCharacters(in: m.range, with: "")
+-            for w in ["позавчера", "вчера", "сегодня", "рублей", "рубля", "руб", "₽"] { note = note.replacingOccurrences(of: w, with: "", options: .caseInsensitive) }
+-            note = note.split(separator: " ").joined(separator: " ").capitalizedFirst
++            let today = Date()
++            let date = low.contains("позавчера") ? today.addingDays(-2).noon : (low.contains("вчера") ? today.addingDays(-1).noon : today.noon)
++            var note = ns.replacingCharacters(in: amountRange, with: "")
++            note = removalRE.stringByReplacingMatches(in: note, range: NSRange(location: 0, length: (note as NSString).length), withTemplate: "")
++            note = note.split(whereSeparator: \.isWhitespace).joined(separator: " ").capitalizedFirst
+             out.append(ParsedItem(type: type, cat: catID, amount: amount, amountText: Fmt.input(amount), date: date, note: String(note.prefix(40))))
+         }
+         return out
+diff --git a/Koshelek/Services.swift b/Koshelek/Services.swift
+index 0097ad8..8c9f649 100644
+--- a/Koshelek/Services.swift
++++ b/Koshelek/Services.swift
+@@ -28,6 +28,11 @@ final class SpeechRecognizer: ObservableObject {
+     private var task: SFSpeechRecognitionTask?
+     private var modern: AnyObject?
+     private var prefix = ""
++    private var sessionID = UUID()
++    private var starting = false
++    private var draining = false
++    private var finalized = false
++    private var tapInstalled = false
+ 
+     func toggle() async {
+         if isRecording { stop() } else { await start() }
+@@ -39,38 +44,59 @@ final class SpeechRecognizer: ObservableObject {
+     }
+ 
+     func start() async {
++        guard !isRecording, !starting, !draining else { return }
++        starting = true
++        let id = UUID()
++        sessionID = id
++        defer { if sessionID == id { starting = false } }
+         error = nil
+         if SFSpeechRecognizer.authorizationStatus() != .authorized {
+             let s = await withCheckedContinuation { (c: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+                 SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) }
+             }
++            guard sessionID == id, !Task.isCancelled else { return }
+             guard s == .authorized else {
+                 error = "Разрешите распознавание речи: Настройки → Копилка → Распознавание речи."
+                 return
+             }
+         }
+         if AVAudioApplication.shared.recordPermission != .granted {
+-            guard await AVAudioApplication.requestRecordPermission() else {
++            let granted = await AVAudioApplication.requestRecordPermission()
++            guard sessionID == id, !Task.isCancelled else { return }
++            guard granted else {
+                 error = "Разрешите доступ к микрофону: Настройки → Копилка → Микрофон."
+                 return
+             }
+         }
++        guard sessionID == id, !Task.isCancelled else { return }
+         prefix = transcript.isEmpty ? "" : transcript.trimmingCharacters(in: .whitespaces) + " "
+         do {
+             let session = AVAudioSession.sharedInstance()
+-            try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+-            try session.setActive(true, options: .notifyOthersOnDeactivation)
++            try session.setCategory(.record, mode: .measurement)
++            try session.setActive(true)
+ 
+             if #available(iOS 26.0, *), let m = await ModernSpeech.makeIfReady(locale: locale) {
++                guard sessionID == id, !Task.isCancelled else {
++                    m.finish()
++                    if sessionID == id { stop() }
++                    return
++                }
+                 modern = m
+                 try startEngine { m.feed($0) }
+-                m.run { [weak self] text in
+-                    Task { @MainActor in self?.update(text) }
+-                }
++                m.run(onText: { [weak self] text in
++                    guard let self, self.sessionID == id else { return }
++                    self.update(text)
++                }, onFinish: { [weak self] in
++                    guard let self, self.sessionID == id else { return }
++                    self.finalized = true
++                })
+             } else {
+-                try startClassic()
++                guard sessionID == id else { return }
++                guard !Task.isCancelled else { stop(); return }
++                try startClassic(id: id)
+             }
+             isRecording = true
++            finalized = false
+             heardThisSession = false
+             lastChange = Date()
+             timer?.invalidate()
+@@ -79,11 +105,11 @@ final class SpeechRecognizer: ObservableObject {
+             }
+         } catch {
+             self.error = "Не удалось включить микрофон: \(error.localizedDescription)"
+-            finish()
++            stop()
+         }
+     }
+ 
+-    private func startClassic() throws {
++    private func startClassic(id: UUID) throws {
+         guard let recognizer, recognizer.isAvailable else {
+             throw NSError(domain: "speech", code: 1, userInfo: [NSLocalizedDescriptionKey: "распознавание речи сейчас недоступно, проверьте интернет"])
+         }
+@@ -97,9 +123,15 @@ final class SpeechRecognizer: ObservableObject {
+             let text = result?.bestTranscription.formattedString
+             let final = result?.isFinal ?? false
+             Task { @MainActor in
+-                guard let self else { return }
++                guard let self, self.sessionID == id else { return }
+                 if let text { self.update(text) }
+-                if final || (err != nil && self.isRecording) { self.finish() }
++                if final || err != nil {
++                    self.finalized = true
++                    if !self.draining && self.isRecording {
++                        if err != nil && self.transcript.isEmpty { self.error = "Распознавание прервалось. Попробуйте ещё раз." }
++                        self.stop()
++                    }
++                }
+             }
+         }
+     }
+@@ -107,8 +139,12 @@ final class SpeechRecognizer: ObservableObject {
+     private func startEngine(_ feed: @escaping (AVAudioPCMBuffer) -> Void) throws {
+         let input = engine.inputNode
+         let format = input.outputFormat(forBus: 0)
+-        input.removeTap(onBus: 0)
++        guard format.sampleRate > 0, format.channelCount > 0 else {
++            throw NSError(domain: "speech", code: 2, userInfo: [NSLocalizedDescriptionKey: "нет активного аудиовхода"])
++        }
++        let id = sessionID
+         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
++            guard buffer.frameLength > 0 else { return }
+             feed(buffer)
+             guard let ch = buffer.floatChannelData?[0] else { return }
+             let n = Int(buffer.frameLength)
+@@ -117,10 +153,11 @@ final class SpeechRecognizer: ObservableObject {
+             let rms = sqrt(sum / Float(max(1, n / 4)))
+             let lvl = min(1, max(0, (20 * log10(max(rms, 0.000_01)) + 50) / 40))   // −50…−10 дБ → 0…1
+             Task { @MainActor in
+-                guard let self else { return }
++                guard let self, self.sessionID == id, self.isRecording, !self.draining else { return }
+                 self.level = self.level * 0.55 + lvl * 0.45   // сглаживание
+             }
+         }
++        tapInstalled = true
+         engine.prepare()
+         try engine.start()
+     }
+@@ -129,35 +166,61 @@ final class SpeechRecognizer: ObservableObject {
+         let full = prefix + text
+         if full != transcript { lastChange = Date() }
+         if !text.trimmingCharacters(in: .whitespaces).isEmpty { heardThisSession = true }
+-        transcript = full
++        if full != transcript { transcript = full }
+     }
+ 
+     func stop() {
++        sessionID = UUID()
++        starting = false
++        draining = false
++        stopAudio()
++        request = nil
++        task?.cancel()
++        task = nil
++        if #available(iOS 26.0, *), let m = modern as? ModernSpeech { m.finish() }
++        modern = nil
++        isRecording = false
++        level = 0
++        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
++    }
++
++    /// Keep accepting the last recognizer result, but never block review indefinitely.
++    func stopAndFinalize() async {
++        guard isRecording, !draining else { return }
++        let id = sessionID
++        draining = true
++        stopAudio()
+         request?.endAudio()
+-        finish()
++        task?.finish()
++        if #available(iOS 26.0, *), let m = modern as? ModernSpeech {
++            modern = nil
++            m.finish()
++        }
++        let clock = ContinuousClock()
++        let deadline = clock.now + .milliseconds(700)
++        while sessionID == id && !finalized && clock.now < deadline && !Task.isCancelled {
++            try? await Task.sleep(for: .milliseconds(25))
++        }
++        if sessionID == id { stop() }
+     }
+ 
+     private func tick() {
+-        guard isRecording, autoStop, heardThisSession else { return }
++        guard isRecording, !draining, autoStop, heardThisSession else { return }
+         if Date().timeIntervalSince(lastChange) > 1.1 {
+-            stop()
++            timer?.invalidate()
++            timer = nil
+             onAutoStop?()
+         }
+     }
+ 
+-    private func finish() {
++    private func stopAudio() {
+         timer?.invalidate()
+         timer = nil
+         if engine.isRunning { engine.stop() }
+-        engine.inputNode.removeTap(onBus: 0)
+-        request = nil
+-        task?.finish()
+-        task = nil
+-        if #available(iOS 26.0, *), let m = modern as? ModernSpeech { m.finish() }
+-        modern = nil
+-        isRecording = false
+-        level = 0
+-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
++        if tapInstalled {
++            engine.inputNode.removeTap(onBus: 0)
++            tapInstalled = false
++        }
+     }
+ }
+ 
+@@ -207,9 +270,11 @@ final class ModernSpeech: @unchecked Sendable {
+         return m
+     }
+ 
+-    func run(onText: @escaping (String) -> Void) {
++    @MainActor
++    func run(onText: @escaping @MainActor (String) -> Void, onFinish: @escaping @MainActor () -> Void) {
+         let transcriber = self.transcriber
+         resultsTask = Task {
++            defer { onFinish() }
+             var finalized = ""
+             do {
+                 for try await r in transcriber.results {
+diff --git a/Koshelek/Views/VoiceOverlay.swift b/Koshelek/Views/VoiceOverlay.swift
+index 4633622..5aa9a47 100644
+--- a/Koshelek/Views/VoiceOverlay.swift
++++ b/Koshelek/Views/VoiceOverlay.swift
+@@ -14,6 +14,7 @@ struct VoiceOverlay: View {
+     @State private var editing = false
+     @FocusState private var focused: Bool
+     @State private var hintIndex = 0
++    @State private var submitting = false
+ 
+     static let hints = [
+         "«Кофе 250, такси 400»",
+@@ -47,7 +48,7 @@ struct VoiceOverlay: View {
+         .task {
+             Haptic.press()
+             appeared = true
+-            speech.onAutoStop = { parse() }
++            speech.onAutoStop = { finishAndParse() }
+             await speech.start()
+             if !speech.isRecording { phase = .idle }
+         }
+@@ -55,8 +56,9 @@ struct VoiceOverlay: View {
+             if !rec && phase == .listening { withAnimation(Motion.spring) { phase = .idle } }
+         }
+         .onChange(of: router.voiceRelease) { _, _ in
+-            if speech.isRecording { speech.stop(); parse() }
++            if speech.isRecording { finishAndParse() }
+         }
++        .onDisappear { speech.onAutoStop = nil; speech.stop() }
+         .onReceive(Timer.publish(every: 2.8, on: .main, in: .common).autoconnect()) { _ in
+             guard speech.transcript.isEmpty else { return }
+             withAnimation(Motion.spring) { hintIndex = (hintIndex + 1) % Self.hints.count }
+@@ -135,12 +137,11 @@ struct VoiceOverlay: View {
+                 Haptic.press()
+                 switch phase {
+                 case .listening:
+-                    speech.stop()
+-                    parse()
++                    finishAndParse()
+                 case .idle:
+                     if speech.transcript.trimmingCharacters(in: .whitespaces).isEmpty {
+                         phase = .listening
+-                        speech.onAutoStop = { parse() }
++                        speech.onAutoStop = { finishAndParse() }
+                         Task { await speech.start(); if !speech.isRecording { phase = .idle } }
+                     } else {
+                         parse()
+@@ -181,6 +182,18 @@ struct VoiceOverlay: View {
+         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { router.voiceOn = false }
+     }
+ 
++    private func finishAndParse() {
++        guard !submitting, phase != .thinking else { return }
++        guard speech.isRecording else { speech.stop(); parse(); return }
++        submitting = true
++        Task {
++            await speech.stopAndFinalize()
++            submitting = false
++            guard appeared else { return }
++            parse()
++        }
++    }
++
+     private func parse() {
+         let text = speech.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+         guard !text.isEmpty, phase != .thinking else { if text.isEmpty { phase = .idle }; return }

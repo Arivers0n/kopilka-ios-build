@@ -1,0 +1,44 @@
+name: Build voice card transfer
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - name: Checkout the audited public build recipe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Select a stable Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, os, re
+          found = []
+          for path in glob.glob('/Applications/Xcode_*.app'):
+              m = re.fullmatch(r'/Applications/Xcode_(\d+(?:\.\d+)*)\.app', path)
+              if m:
+                  found.append((tuple(map(int, m[1].split('.'))), path))
+          if not found:
+              raise SystemExit('No stable Xcode installation')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
+              f.write('DEVELOPER_DIR=' + max(found)[1] + '/Contents/Developer\n')
+          PY
+      - name: Build, verify and encrypt
+        run: bash build.sh
+      - name: Store encrypted transfer only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: voice-card-encrypted-transfer
+          path: |
+            ${{ runner.temp }}/voice-transfer/placeholder.ipa.cms
+            ${{ runner.temp }}/voice-transfer/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1

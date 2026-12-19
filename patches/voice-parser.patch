@@ -1,0 +1,92 @@
+--- a/Koshelek/Brain.swift
++++ b/Koshelek/Brain.swift
+@@ -332,6 +332,7 @@
+     }
+ 
+     static func parseSpeech(_ text: String, ctx: ModelContext) async throws -> [ParsedItem] {
++        guard !LocalParser.requiresTransferForm(text) else { return [] }
+         guard Claude.available else { return LocalParser.parse(text) }
+         let prompt = """
+         Ты помогаешь вести личный бюджет в рублях. \(todayLine)
+@@ -343,7 +344,8 @@
+         - Если человек поправился («ой нет, не пятьсот, а шестьсот») — бери исправленное.
+         - Числа словами и сленг: «полторы тыщи»=1500, «тыща», «штука», «косарь»=1000, «пятихатка»=500, «полтос»=50, «сотка»=100, «пятёрка» в контексте тысяч=5000, «восемь пятьсот», «восемь с половиной» (о тысячах)=8500, «к» и «тыс»=×1000. «где-то», «примерно», «около» — бери названное число.
+         - Разбирай дату для каждой операции отдельно: «вчера кофе 250; сегодня такси 400» — две разные даты. Даты в YYYY-MM-DD, не позже сегодня.
+-        - Сумма 250,75 или 250.75 — это 250 рублей 75 копеек, не две операции. Время (18:30) и номера карт не являются суммой. Не придумывай сумму.
++        - Сумма 250,75 или 250.75, а также «250 рублей 75 копеек» — это 250.75, не две операции. Время (18:30) и номера карт не являются суммой. Не придумывай сумму.
++        - Перевод между своими счетами никогда не помечай расходом или доходом; пропусти его.
+         - Обычные операции: {"kind":"tx","type":"exp"|"inc","amount":число,"cat":"id","date":"YYYY-MM-DD","note":"коротко, с большой буквы, до 40 символов"}. Магазин или место — в note.
+         Ответь только JSON-массивом записей. Если ничего не нашлось — [].
+         """
+@@ -434,6 +436,22 @@
+     private static let numberRE = try! NSRegularExpression(
+         pattern: "(?<![\\p{L}\\p{N}.,])([−–-]?[0-9]+(?:[ \\u00A0\\u202F][0-9]{3})*(?:[.,][0-9]+)?)(?![0-9.,][0-9])(?:[ \\t]*(тыс[а-яё.]*|к(?![а-яё])|k(?![a-z])))?",
+         options: [.caseInsensitive])
++    private static let compoundRE = try! NSRegularExpression(
++        pattern: "(?<![\\p{L}\\p{N}.,])([0-9]+(?:[ \\u00A0\\u202F][0-9]{3})*)[ \\t]+руб(?:ль|ля|лей|\\.)?[ \\t]+([0-9]{1,2})[ \\t]+копе(?:йка|йки|ек)(?![а-яё])",
++        options: [.caseInsensitive])
++    private static let kopeckRE = try! NSRegularExpression(pattern: "(?<![а-яё])коп(?:ейк[аиу]|еек|\\.)(?![а-яё])", options: [.caseInsensitive])
++    private static let detachedMinusRE = try! NSRegularExpression(pattern: "(?<![0-9])[−–-][ \\t]+[0-9]")
++    private static let correctionRE = try! NSRegularExpression(
++        pattern: "(?:^|[^а-яё])не[ \\t]+[0-9][0-9., \\t]*(?:руб(?:лей|ля|ль)?[ \\t]*)?,[ \\t]*а[ \\t]+[0-9]",
++        options: [.caseInsensitive])
++    private static let transferRE = try! NSRegularExpression(
++        pattern: "(?:^|[^а-яё])(?:перевод|перев[её]л[аи]?|перекинул[аи]?|перебросил[аи]?)[^;,.\\r\\n]{0,80}(?:между[ \\t]+(?:своими[ \\t]+)?сч[её]тами|с[ \\t]+(?:карты|сч[её]та|накопительного[ \\t]+сч[её]та|наличных)[^;,.\\r\\n]{0,32}на[ \\t]+(?:карту|сч[её]т|наличн[а-яё]*))",
++        options: [.caseInsensitive])
++
++    static func requiresTransferForm(_ text: String) -> Bool {
++        transferRE.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
++    }
++
+     private static let timeRE = try! NSRegularExpression(pattern: "(?<![0-9])(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?![0-9])")
+     private static let uncertainRE = try! NSRegularExpression(
+         pattern: "(?:^|[^а-яё])(?:минус|планирую|хочу купить|не покупал[аи]?|ой нет|не [0-9])(?:$|[^а-яё])",
+@@ -487,6 +505,7 @@
+     static func parse(_ text: String) -> [ParsedItem] {
+         let source = text as NSString
+         let fullRange = NSRange(location: 0, length: source.length)
++        guard !requiresTransferForm(text), correctionRE.firstMatch(in: text, range: fullRange) == nil else { return [] }
+         var parts: [String] = [], from = 0
+         for separator in separatorRE.matches(in: text, range: fullRange) {
+             parts.append(source.substring(with: NSRange(location: from, length: separator.range.location - from)))
+@@ -499,14 +518,24 @@
+             guard !p.isEmpty else { continue }
+             let ns = p as NSString
+             let range = NSRange(location: 0, length: ns.length)
+-            guard uncertainRE.firstMatch(in: p, range: range) == nil else { continue }
++            guard uncertainRE.firstMatch(in: p, range: range) == nil,
++                  detachedMinusRE.firstMatch(in: p, range: range) == nil else { continue }
+             let times = timeRE.matches(in: p, range: range)
+             let nums = numberRE.matches(in: p, range: range).filter { number in
+                 !times.contains { NSIntersectionRange(number.range, $0.range).length > 0 }
+             }
+             var amount: Double
+             let amountRange: NSRange
+-            if nums.count == 1, let m = nums.first {
++            if let compound = compoundRE.firstMatch(in: p, range: range),
++               nums.count == 2, nums.allSatisfy({ NSIntersectionRange($0.range, compound.range).length == $0.range.length }),
++               let rubles = parseAmount(ns.substring(with: compound.range(at: 1)).replacingOccurrences(of: "\u{202F}", with: "")),
++               let kopecks = Double(ns.substring(with: compound.range(at: 2))) {
++                amount = rubles + kopecks / 100
++                amountRange = compound.range
++            } else if kopeckRE.firstMatch(in: p, range: range) != nil {
++                // Refuse to treat the remaining kopeck numeral as a full ruble amount.
++                continue
++            } else if nums.count == 1, let m = nums.first {
+                 let digits = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "\u{202F}", with: "")
+                 guard let parsed = parseAmount(digits) else { continue }
+                 amount = parsed * (m.range(at: 2).location == NSNotFound ? 1 : 1000)
+--- a/Koshelek/Views/VoiceOverlay.swift
++++ b/Koshelek/Views/VoiceOverlay.swift
+@@ -197,6 +197,11 @@
+     private func parse() {
+         let text = speech.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+         guard !text.isEmpty, phase != .thinking else { if text.isEmpty { phase = .idle }; return }
++        if LocalParser.requiresTransferForm(text) {
++            err = "Перевод между своими счетами добавьте вручную: выберите «Перевод», откуда и куда."
++            phase = .idle
++            return
++        }
+         editing = false
+         focused = false
+         withAnimation(Motion.spring) { phase = .thinking }
